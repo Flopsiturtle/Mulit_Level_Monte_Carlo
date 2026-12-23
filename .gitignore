@@ -1,0 +1,22 @@
+# Ignore everything by default
+*
+
+# Allow traversing subdirectories
+!*/
+
+# Never traverse data, build, cache, or editor folders
+data/
+build/
+results/
+img/
+.vscode/
+__pycache__/
+.ipynb_checkpoints/
+
+# Track only Python files, Jupyter notebooks, and .gitignore
+!*.py
+!*.ipynb
+!.gitignore
+
+# Ignore legacy notebook
+Paper_analysis.ipynb

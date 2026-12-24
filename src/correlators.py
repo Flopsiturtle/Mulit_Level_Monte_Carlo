@@ -188,6 +188,41 @@ def wmean(data, ensemble=None):
     return result
 
 
+def effective_mass(corr, T_max=None, mode="combined", variant="cosh"):
+    """Compute effective mass from a pe.Corr or a wmean channel dict {'all', 'cross', 'same'}."""
+    # Helper to keep only [0, t_end) while preserving full lattice extent T for cosh
+    def _slice(c, t_end):
+        if t_end is None or t_end >= c.T:
+            return c
+        return pe.Corr([c[t] for t in range(t_end)], padding=[0, c.T - t_end])
+
+    # Select or combine channels when given a wmean channel dict
+    if isinstance(corr, dict):
+        if mode == "combined":
+            m_same = _slice(corr["same"], T_max).m_eff(variant=variant)
+            m_cross = _slice(corr["cross"], T_max).m_eff(variant=variant)
+            m_same.gm()
+            m_cross.gm()
+            T_full = corr["same"].T
+            n_pts = min(m_same.T, m_cross.T) if T_max is None else min(T_max - 1, m_same.T, m_cross.T)
+            meff = pe.Corr(
+                [wmean([m_same[t], m_cross[t]]) for t in range(n_pts)],
+                padding=[0, T_full - n_pts],
+            )
+            meff.gm()
+            return meff
+        if mode not in corr:
+            raise KeyError(f"Unknown mode {mode!r}; expected 'combined' or one of {list(corr.keys())}.")
+        corr_use = _slice(corr[mode], T_max)
+    else:
+        corr_use = _slice(corr, T_max)
+
+    # Compute the effective mass and evaluate its errors
+    meff = corr_use.m_eff(variant=variant)
+    meff.gm()
+    return meff
+
+
 def dist_to_boundaries(t, bounds=(9, 19, 29, 39), T=40):
     """Computes the shortest distance to the nearest boundary on a periodic lattice of extent T."""
     t_arr = np.asarray(t)

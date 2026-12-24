@@ -225,10 +225,10 @@ def generate_and_save_3pt(
 
 if __name__ == "__main__":
     # Example starter job: 2-level two-point correlator for A1_P+ at zero momentum
-    op_a1pp3_p0 = make_operator("Glueballs/momentum_0_0_0/iteration_3/shape_0/A1_P+")
+    op_sink = make_operator("Glueballs/momentum_0_0_0/iteration_3/shape_0/A1_P+")
 
     generate_and_save_2pt(
         ensemble="dt1p19_dt1p4",
-        level="2lvl",
-        op_sink=op_a1pp3_p0,
+        level="1lvl",
+        op_sink=op_sink,
     )

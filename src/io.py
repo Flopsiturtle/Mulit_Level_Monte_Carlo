@@ -83,6 +83,58 @@ def load_dt1p19(path=None):
     }
 
 
+def check_h5_data(path, dataset=None, verbose=True):
+    """Inspect numeric datasets in an HDF5 file for NaNs, infinities, exact zeros, and ranges."""
+    h5_path = Path(path)
+    report = {}
+
+    # Collect either the requested dataset or every dataset stored in the file
+    with h5py.File(h5_path, "r") as f:
+        targets = []
+        if dataset is not None:
+            targets.append((dataset, f[dataset]))
+        else:
+            f.visititems(
+                lambda name, obj: targets.append((name, obj))
+                if isinstance(obj, h5py.Dataset)
+                else None
+            )
+
+        # Compute validity counts and value ranges for each numeric dataset
+        for name, dset in targets:
+            arr = dset[...]
+            if not np.issubdtype(arr.dtype, np.number):
+                continue
+
+            is_float = np.issubdtype(arr.dtype, np.floating)
+            n_nan = int(np.isnan(arr).sum()) if is_float else 0
+            n_inf = int(np.isinf(arr).sum()) if is_float else 0
+            n_zero = int(np.count_nonzero(arr == 0))
+
+            finite = arr[np.isfinite(arr)] if is_float else arr
+            summary = {
+                "shape": arr.shape,
+                "dtype": str(arr.dtype),
+                "n_nan": n_nan,
+                "n_inf": n_inf,
+                "n_zero": n_zero,
+                "min": float(np.min(finite)) if finite.size else np.nan,
+                "max": float(np.max(finite)) if finite.size else np.nan,
+                "mean": float(np.mean(finite)) if finite.size else np.nan,
+            }
+            report[name] = summary
+
+            if verbose:
+                status = "OK" if (n_nan == 0 and n_inf == 0 and n_zero == 0) else "CHECK"
+                print(
+                    f"[{status}] {name} {summary['shape']}: "
+                    f"nan={n_nan}, inf={n_inf}, zero={n_zero}, "
+                    f"min={summary['min']:.3e}, max={summary['max']:.3e}, mean={summary['mean']:.3e}"
+                )
+
+    return report
+
+
 # =============================================================================
 # pyerrors JSON Serialization Helpers
 # =============================================================================

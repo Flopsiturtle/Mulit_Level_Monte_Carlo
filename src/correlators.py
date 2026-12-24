@@ -1,5 +1,3 @@
-import re
-
 import numpy as np
 import pyerrors as pe
 
@@ -7,13 +5,6 @@ import pyerrors as pe
 # =============================================================================
 # Init / Helper Functions
 # =============================================================================
-
-
-def test_zeros(data):
-    zeros = np.where(data == 0)
-    Nans = np.where(data == None)
-    nans = np.where(data == np.nan)
-    return zeros, Nans, nans
 
 
 def classify_region_dt1p9_dt1p4(x):
@@ -52,76 +43,149 @@ def classify_region_dt1p19_dt1p4(x):
     return ID
 
 
+# Domain boundaries and region classifiers keyed by ensemble name
+ENSEMBLE_GEOMETRY = {
+    "dt1p9_dt1p4": {
+        "classify_fn": classify_region_dt1p9_dt1p4,
+        "primary_bounds": (9, 19, 29, 39),
+        "sub_bounds": (4, 14, 24, 34),
+    },
+    "dt1p19_dt1p4": {
+        "classify_fn": classify_region_dt1p19_dt1p4,
+        "primary_bounds": (19, 39),
+        "sub_bounds": (4, 9, 14, 24, 29, 34),
+    },
+}
+
+
 def translate(peCorr):
-    if type(peCorr) is pe.obs.Obs:
+    """Extract central values, errors, and errors-of-errors from an Obs or sequence of Obs."""
+    if isinstance(peCorr, pe.Obs):
         return [peCorr.value, peCorr.dvalue, peCorr.ddvalue]
-    else:
-        vals = []
-        error = []
-        derror = []
 
-        for c in peCorr:
-            try:
-                vals.append(c.value)
-                error.append(c.dvalue)
-                derror.append(c.ddvalue)
-            except AttributeError:
-                print("AttributeError on:", c)
-                vals.append(np.nan)
-                error.append(np.nan)
-                derror.append(np.nan)
+    vals = []
+    error = []
+    derror = []
 
-        return vals, error, derror
+    # Convert each entry, turning missing (None) slices into NaN for plotting
+    for c in peCorr:
+        if c is None:
+            vals.append(np.nan)
+            error.append(np.nan)
+            derror.append(np.nan)
+            continue
+        try:
+            vals.append(c.value)
+            error.append(c.dvalue)
+            derror.append(c.ddvalue)
+        except AttributeError:
+            print("AttributeError on:", c)
+            vals.append(np.nan)
+            error.append(np.nan)
+            derror.append(np.nan)
+
+    return vals, error, derror
 
 
-def wmean(peCorr):
-    # print(peCorr)
-    wObs = 0
-    w = 0
-    for obs in peCorr:
+def _wmean_1d(obs_seq):
+    """Compute one inverse-variance weighted average from a 1D sequence of Obs."""
+    w_sum = 0.0
+    obs_sum = 0
+
+    # Weight each non-empty observable by the inverse of its squared error
+    for obs in obs_seq:
+        if obs is None:
+            continue
         weight = obs.dvalue**-2
-        w += weight
-        wObs += obs * weight
-    wObs /= w
-    wObs.gm()
-    return wObs
+        w_sum += weight
+        obs_sum += obs * weight
+
+    if w_sum == 0.0:
+        return None
+
+    avg = obs_sum / w_sum
+    avg.gm()
+    return avg
 
 
-def wmean_cross(peCorr, t, classify_fn=classify_region_dt1p19_dt1p4):
-    T = peCorr.T
-    wObs = 0
-    w = 0
-    for t0, obs in enumerate(peCorr):
-        p0 = classify_fn(t0)
-        p1 = classify_fn((t0 + t) % T)
-        if p0[0] >= 0 and p1[0] >= 0 and p0[0] != p1[0]:
-            weight = obs.dvalue**-2
-            w += weight
-            wObs += obs * weight
-    if w == 0:
-        return wmean(peCorr)
-    wObs /= w
-    wObs.gm()
-    return wObs
+def wmean(data, ensemble=None):
+    """Compute inverse-variance weighted averages over a 1D sequence or a 2D (t0, t) matrix.
 
-
-def extract_metadata(func):
-    """Extracts level type and domain decomposition signature from function name.
-
-    Example: 'corr_2pt_1lvl_dt1p9_dt1p4' -> ('1-level', 'dt1p9_dt1p4')
+    - 1D input (list, 1D array, or pe.Corr): returns a single weighted pe.Obs.
+    - 2D input without ensemble: averages along axis 0 (t0) and returns one pe.Corr.
+    - 2D input with ensemble: averages along axis 0 in one pass and returns
+      {'all': pe.Corr, 'cross': pe.Corr, 'same': pe.Corr} split by level-2 domains.
     """
-    name = getattr(func, "__name__", "")
-    if not name and hasattr(func, "func"):
-        name = getattr(func.func, "__name__", "")
+    # Handle 1D sequences of observables directly
+    if not (isinstance(data, np.ndarray) and data.ndim == 2):
+        return _wmean_1d(data)
 
-    level_label = (
-        "2-level" if "2lvl" in name else "1-level" if "1lvl" in name else name
-    )
+    # For a 2D matrix without an ensemble tag, compute a single weighted average per column
+    T, n_cols = data.shape
+    if ensemble is None:
+        corr = pe.Corr([_wmean_1d(data[:, j]) for j in range(n_cols)])
+        corr.gm()
+        return corr
 
-    match = re.search(r"(dt\w+)", name)
-    decomp_tag = match.group(1) if match else "default"
+    # Precompute the level-2 domain index once for every source time slice
+    classify_fn = ENSEMBLE_GEOMETRY[ensemble]["classify_fn"]
+    lvl2_region = [classify_fn(t0)[0] for t0 in range(T)]
 
-    return level_label, decomp_tag
+    all_list = []
+    cross_list = []
+    same_list = []
+
+    # Loop over separations and accumulate cross-domain and same-domain sums in one pass
+    for t in range(n_cols):
+        w_cross = 0.0
+        obs_cross = 0
+        w_same = 0.0
+        obs_same = 0
+
+        for t0 in range(T):
+            obs = data[t0, t]
+            if obs is None:
+                continue
+
+            weight = obs.dvalue**-2
+            weighted = obs * weight
+
+            r0 = lvl2_region[t0]
+            r1 = lvl2_region[(t0 + t) % T]
+            if r0 >= 0 and r1 >= 0 and r0 != r1:
+                w_cross += weight
+                obs_cross += weighted
+            else:
+                # Include pairs in the same level-2 region and pairs touching a frozen boundary
+                w_same += weight
+                obs_same += weighted
+
+        # Build the three channel averages from the two disjoint sums
+        c_cross = obs_cross / w_cross if w_cross > 0.0 else None
+        c_same = obs_same / w_same if w_same > 0.0 else None
+
+        if w_cross > 0.0 and w_same > 0.0:
+            c_all = (obs_cross + obs_same) / (w_cross + w_same)
+        elif w_cross > 0.0:
+            c_all = obs_cross / w_cross
+        elif w_same > 0.0:
+            c_all = obs_same / w_same
+        else:
+            c_all = None
+
+        all_list.append(c_all)
+        cross_list.append(c_cross)
+        same_list.append(c_same)
+
+    # Wrap each channel as a pe.Corr and evaluate its errors once
+    result = {
+        "all": pe.Corr(all_list),
+        "cross": pe.Corr(cross_list),
+        "same": pe.Corr(same_list),
+    }
+    for corr in result.values():
+        corr.gm()
+    return result
 
 
 def dist_to_boundaries(t, bounds=(9, 19, 29, 39), T=40):
@@ -130,22 +194,6 @@ def dist_to_boundaries(t, bounds=(9, 19, 29, 39), T=40):
     diffs = np.abs(t_arr[..., np.newaxis] - np.asarray(bounds))
     periodic_diffs = np.minimum(diffs, T - diffs)
     return np.min(periodic_diffs, axis=-1)
-
-
-def t0_loop(corr, dset, *times):
-    T = dset[0].shape[-1]
-    Corr = pe.Corr([corr(dset, t0, *times) for t0 in range(T)])
-
-    Corr.gm()
-    return Corr
-
-
-def t_loop(corr, dset, *times):
-    T = dset[0].shape[-1]
-    Corr = pe.Corr([corr(dset, *times, t) for t in range(T)])
-
-    Corr.gm()
-    return Corr
 
 
 # =============================================================================
@@ -220,63 +268,6 @@ def corr_2pt_1lvl_dt1p9_dt1p4(dset, t0, t):
     corr.gm()
     return corr
 
-
-def corr_2pt_2lvl_dt1p9(dset, t0, t):
-    T = dset[0].shape[-1]
-    t1 = (t0 + t) % T
-    if dset[0].ndim == 4:
-        dset = (dset[0][:, :, 0, :], dset[1][:, :, 0, :])
-
-    p1 = classify_region_dt1p9_dt1p4(t0)
-    p0 = classify_region_dt1p9_dt1p4(t1)
-
-    VEV = pe.Obs([np.mean(dset[0][:, :, t1], axis=1)], ["dt1p9_dt1p4"]) * pe.Obs(
-        [np.mean(dset[1][:, :, t0], axis=1)], ["dt1p9_dt1p4"]
-    )
-
-    if p0[0] == p1[0] or np.any([p0[0], p1[0]] == -1):
-        # ((01))
-        corr = (
-            pe.Obs(
-                [np.mean(dset[0][:, :, t1] * dset[1][:, :, t0], axis=1)],
-                ["dt1p9_dt1p4"],
-            )
-            - VEV
-        )
-    else:
-        # ((0)(1))
-        corr = (
-            pe.Obs(
-                [
-                    np.mean(dset[0][:, :, t1], axis=1)
-                    * np.mean(dset[1][:, :, t0], axis=1)
-                ],
-                ["dt1p9_dt1p4"],
-            )
-            - VEV
-        )
-    corr.gm()
-    return corr
-
-
-def corr_2pt_1lvl_dt1p9(dset, t0, t):
-    N0, N1, T = dset[0].shape
-    t1 = (t0 + t) % T
-    if dset[0].ndim == 4:
-        dset = (dset[0][:, :, 0, :], dset[1][:, :, 0, :])
-    VEV = pe.Obs([np.mean(dset[0][:, :, t1], axis=1)], ["dt1p9_dt1p4"]) * pe.Obs(
-        [np.mean(dset[1][:, :, t0], axis=1)], ["dt1p9_dt1p4"]
-    )
-
-    corr = (
-        pe.Obs(
-            [np.mean(dset[0][:, :, t1] * dset[1][:, :, t0], axis=1)],
-            ["dt1p9_dt1p4"],
-        )
-        - VEV
-    )
-    corr.gm()
-    return corr
 
 
 # =============================================================================
@@ -505,110 +496,6 @@ def corr_3pt_1lvl_dt1p9_dt1p4(dset, t0, tau, ts):
     return corr
 
 
-def corr_3pt_3lvl_dt1p9(dset, t0, tau, ts):
-    N0, N1, T = dset[0].shape
-    t1 = (t0 + tau) % T
-    t2 = (t0 + ts) % T
-    if dset[0].ndim == 4:
-        dset = (dset[0][:, :, 0, :], dset[1][:, :, 0, :])
-    p2 = classify_region_dt1p9_dt1p4(t0)
-    p1 = classify_region_dt1p9_dt1p4(t1)
-    p0 = classify_region_dt1p9_dt1p4(t2)
-    VEV = (
-        pe.Obs([np.mean(dset[2][:, :, t0], axis=1)], ["dt1p9_dt1p4"])
-        * corr_2pt_2lvl_dt1p9((dset[0], dset[1]), t1, ts - tau)
-        + pe.Obs([np.mean(dset[1][:, :, t1], axis=1)], ["dt1p9_dt1p4"])
-        * corr_2pt_2lvl_dt1p9((dset[0], dset[2]), t0, ts)
-        + pe.Obs([np.mean(dset[0][:, :, t2], axis=1)], ["dt1p9_dt1p4"])
-        * corr_2pt_2lvl_dt1p9((dset[1], dset[2]), t0, tau)
-        + pe.Obs([np.mean(dset[2][:, :, t0], axis=1)], ["dt1p9_dt1p4"])
-        * pe.Obs([np.mean(dset[1][:, :, t1], axis=1)], ["dt1p9_dt1p4"])
-        * pe.Obs([np.mean(dset[0][:, :, t2], axis=1)], ["dt1p9_dt1p4"])
-    )
-
-    if p0[0] == p1[0] == p2[0] or p1[0] == -1:
-        corr = (
-            pe.Obs(
-                [
-                    np.mean(
-                        dset[0][:, :, t2] * dset[1][:, :, t1] * dset[2][:, :, t0],
-                        axis=1,
-                    )
-                ],
-                ["dt1p9_dt1p4"],
-            )
-            - VEV
-        )
-    elif p0[0] != p1[0] == p2[0]:
-        corr = (
-            pe.Obs(
-                [
-                    np.mean(dset[0][:, :, t2], axis=1)
-                    * np.mean(dset[1][:, :, t1] * dset[2][:, :, t0], axis=1)
-                ],
-                ["dt1p9_dt1p4"],
-            )
-            - VEV
-        )
-    elif p0[0] == p1[0] != p2[0]:
-        corr = (
-            pe.Obs(
-                [
-                    np.mean(dset[0][:, :, t2] * dset[1][:, :, t1], axis=1)
-                    * np.mean(dset[2][:, :, t0], axis=1)
-                ],
-                ["dt1p9_dt1p4"],
-            )
-            - VEV
-        )
-    elif p0[0] != p1[0] != p2[0]:
-        corr = (
-            pe.Obs(
-                [
-                    np.mean(dset[0][:, :, t2], axis=1)
-                    * np.mean(dset[1][:, :, t1], axis=1)
-                    * np.mean(dset[2][:, :, t0], axis=1)
-                ],
-                ["dt1p9_dt1p4"],
-            )
-            - VEV
-        )
-    corr.gm()
-    return corr
-
-
-def corr_3pt_1lvl_dt1p9(dset, t0, tau, ts):
-    N0, N1, T = dset[0].shape
-    t1 = (t0 + tau) % T
-    t2 = (t0 + ts) % T
-    if dset[0].ndim == 4:
-        dset = (dset[0][:, :, 0, :], dset[1][:, :, 0, :])
-    VEV = (
-        pe.Obs([np.mean(dset[2][:, :, t0], axis=1)], ["dt1p9_dt1p4"])
-        * corr_2pt_1lvl_dt1p9((dset[0], dset[1]), t1, ts - tau)
-        + pe.Obs([np.mean(dset[1][:, :, t1], axis=1)], ["dt1p9_dt1p4"])
-        * corr_2pt_1lvl_dt1p9((dset[0], dset[2]), t0, ts)
-        + pe.Obs([np.mean(dset[0][:, :, t2], axis=1)], ["dt1p9_dt1p4"])
-        * corr_2pt_1lvl_dt1p9((dset[1], dset[2]), t0, tau)
-        + pe.Obs([np.mean(dset[2][:, :, t0], axis=1)], ["dt1p9_dt1p4"])
-        * pe.Obs([np.mean(dset[1][:, :, t1], axis=1)], ["dt1p9_dt1p4"])
-        * pe.Obs([np.mean(dset[0][:, :, t2], axis=1)], ["dt1p9_dt1p4"])
-    )
-
-    corr = (
-        pe.Obs(
-            [
-                np.mean(
-                    dset[0][:, :, t2] * dset[1][:, :, t1] * dset[2][:, :, t0], axis=1
-                )
-            ],
-            ["dt1p9_dt1p4"],
-        )
-        - VEV
-    )
-    corr.gm()
-    return corr
-
 
 # =============================================================================
 # dt1p19_dt1p4 — 2pt-function
@@ -682,61 +569,6 @@ def corr_2pt_1lvl_dt1p19_dt1p4(dset, t0, t):
     corr.gm()
     return corr
 
-
-def corr_2pt_2lvl_dt1p19(dset, t0, t):
-    T = dset[0].shape[-1]
-    t1 = (t0 + t) % T
-    if dset[0].ndim == 4:
-        dset = (dset[0][:, :, 0, :], dset[1][:, :, 0, :])
-    p1 = classify_region_dt1p19_dt1p4(t0)
-    p0 = classify_region_dt1p19_dt1p4(t1)
-    VEV = pe.Obs([np.mean(dset[0][:, :, t1], axis=1)], ["dt1p19_dt1p4"]) * pe.Obs(
-        [np.mean(dset[1][:, :, t0], axis=1)], ["dt1p19_dt1p4"]
-    )
-
-    if p0[0] == p1[0] or np.any([p0[0], p1[0]] == -1):
-        # ((01))
-        corr = (
-            pe.Obs(
-                [np.mean(dset[0][:, :, t1] * dset[1][:, :, t0], axis=1)],
-                ["dt1p19_dt1p4"],
-            )
-            - VEV
-        )
-    else:
-        # ((0)(1))
-        corr = (
-            pe.Obs(
-                [
-                    np.mean(dset[0][:, :, t1], axis=1)
-                    * np.mean(dset[1][:, :, t0], axis=1)
-                ],
-                ["dt1p19_dt1p4"],
-            )
-            - VEV
-        )
-    corr.gm()
-    return corr
-
-
-def corr_2pt_1lvl_dt1p19(dset, t0, t):
-    N0, N1, T = dset[0].shape
-    t1 = (t0 + t) % T
-    if dset[0].ndim == 4:
-        dset = (dset[0][:, :, 0, :], dset[1][:, :, 0, :])
-    VEV = pe.Obs([np.mean(dset[0][:, :, t1], axis=1)], ["dt1p19_dt1p4"]) * pe.Obs(
-        [np.mean(dset[1][:, :, t0], axis=1)], ["dt1p19_dt1p4"]
-    )
-
-    corr = (
-        pe.Obs(
-            [np.mean(dset[0][:, :, t1] * dset[1][:, :, t0], axis=1)],
-            ["dt1p19_dt1p4"],
-        )
-        - VEV
-    )
-    corr.gm()
-    return corr
 
 
 # =============================================================================
@@ -964,107 +796,3 @@ def corr_3pt_1lvl_dt1p19_dt1p4(dset, t0, tau, ts):
     corr.gm()
     return corr
 
-
-def corr_3pt_3lvl_dt1p19(dset, t0, tau, ts):
-    N0, N1, T = dset[0].shape
-    t1 = (t0 + tau) % T
-    t2 = (t0 + ts) % T
-    if dset[0].ndim == 4:
-        dset = (dset[0][:, :, 0, :], dset[1][:, :, 0, :])
-    p2 = classify_region_dt1p19_dt1p4(t0)
-    p1 = classify_region_dt1p19_dt1p4(t1)
-    p0 = classify_region_dt1p19_dt1p4(t2)
-    VEV = (
-        pe.Obs([np.mean(dset[2][:, :, t0], axis=1)], ["dt1p19_dt1p4"])
-        * corr_2pt_2lvl_dt1p19((dset[0], dset[1]), t1, ts - tau)
-        + pe.Obs([np.mean(dset[1][:, :, t1], axis=1)], ["dt1p19_dt1p4"])
-        * corr_2pt_2lvl_dt1p19((dset[0], dset[2]), t0, ts)
-        + pe.Obs([np.mean(dset[0][:, :, t2], axis=1)], ["dt1p19_dt1p4"])
-        * corr_2pt_2lvl_dt1p19((dset[1], dset[2]), t0, tau)
-        + pe.Obs([np.mean(dset[2][:, :, t0], axis=1)], ["dt1p19_dt1p4"])
-        * pe.Obs([np.mean(dset[1][:, :, t1], axis=1)], ["dt1p19_dt1p4"])
-        * pe.Obs([np.mean(dset[0][:, :, t2], axis=1)], ["dt1p19_dt1p4"])
-    )
-
-    if p0[0] == p1[0] == p2[0] or p1[0] == -1:
-        corr = (
-            pe.Obs(
-                [
-                    np.mean(
-                        dset[0][:, :, t2] * dset[1][:, :, t1] * dset[2][:, :, t0],
-                        axis=1,
-                    )
-                ],
-                ["dt1p19_dt1p4"],
-            )
-            - VEV
-        )
-    elif p0[0] != p1[0] == p2[0]:
-        corr = (
-            pe.Obs(
-                [
-                    np.mean(dset[0][:, :, t2], axis=1)
-                    * np.mean(dset[1][:, :, t1] * dset[2][:, :, t0], axis=1)
-                ],
-                ["dt1p19_dt1p4"],
-            )
-            - VEV
-        )
-    elif p0[0] == p1[0] != p2[0]:
-        corr = (
-            pe.Obs(
-                [
-                    np.mean(dset[0][:, :, t2] * dset[1][:, :, t1], axis=1)
-                    * np.mean(dset[2][:, :, t0], axis=1)
-                ],
-                ["dt1p19_dt1p4"],
-            )
-            - VEV
-        )
-    elif p0[0] != p1[0] != p2[0]:
-        corr = (
-            pe.Obs(
-                [
-                    np.mean(dset[0][:, :, t2], axis=1)
-                    * np.mean(dset[1][:, :, t1], axis=1)
-                    * np.mean(dset[2][:, :, t0], axis=1)
-                ],
-                ["dt1p19_dt1p4"],
-            )
-            - VEV
-        )
-    corr.gm()
-    return corr
-
-
-def corr_3pt_1lvl_dt1p19(dset, t0, tau, ts):
-    N0, N1, T = dset[0].shape
-    t1 = (t0 + tau) % T
-    t2 = (t0 + ts) % T
-    if dset[0].ndim == 4:
-        dset = (dset[0][:, :, 0, :], dset[1][:, :, 0, :])
-    VEV = (
-        pe.Obs([np.mean(dset[2][:, :, t0], axis=1)], ["dt1p19_dt1p4"])
-        * corr_2pt_1lvl_dt1p19((dset[0], dset[1]), t1, ts - tau)
-        + pe.Obs([np.mean(dset[1][:, :, t1], axis=1)], ["dt1p19_dt1p4"])
-        * corr_2pt_1lvl_dt1p19((dset[0], dset[2]), t0, ts)
-        + pe.Obs([np.mean(dset[0][:, :, t2], axis=1)], ["dt1p19_dt1p4"])
-        * corr_2pt_1lvl_dt1p19((dset[1], dset[2]), t0, tau)
-        + pe.Obs([np.mean(dset[2][:, :, t0], axis=1)], ["dt1p19_dt1p4"])
-        * pe.Obs([np.mean(dset[1][:, :, t1], axis=1)], ["dt1p19_dt1p4"])
-        * pe.Obs([np.mean(dset[0][:, :, t2], axis=1)], ["dt1p19_dt1p4"])
-    )
-
-    corr = (
-        pe.Obs(
-            [
-                np.mean(
-                    dset[0][:, :, t2] * dset[1][:, :, t1] * dset[2][:, :, t0], axis=1
-                )
-            ],
-            ["dt1p19_dt1p4"],
-        )
-        - VEV
-    )
-    corr.gm()
-    return corr

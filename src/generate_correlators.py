@@ -14,7 +14,7 @@ from src.correlators import (
     corr_3pt_3lvl_dt1p19_dt1p4,
     corr_3pt_3lvl_dt1p9_dt1p4,
 )
-from src.io import list_correlators, make_operator, save_correlator
+from src.io import _EMT_PREFACTOR, list_correlators, make_operator, save_correlator
 from src.paths import DATA_DIR
 
 # Map each ensemble name to its raw HDF5 data file
@@ -224,19 +224,15 @@ def generate_and_save_3pt(
 
 
 if __name__ == "__main__":
-    # Zero-momentum A1_P+ glueball operator for 2-level scaling and domain-error scans
-    op_sink = make_operator("Glueballs/momentum_0_0_0/iteration_3/shape_0/A1_P+")
+    op_glue = make_operator("Glueballs/momentum_0_0_0/iteration_3/shape_0/A1_P+")
+    op_emt2 = make_operator(
+        "EMT/momentum_0_0_0/iteration_0/representation_2",
+        prefactor=-_EMT_PREFACTOR,
+    )
 
-    # Combine the N1 scaling scan (with N2=1) and the full (1000, 10) pair without duplicates
-    n1_scan = [1, 10, 30, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000]
-    n_pairs = [(n1, 1) for n1 in n1_scan] + [(1000, 10)]
-
-    # Compute and cache each (N1, N2) 2-level two-point correlator matrix
-    for n1, n2 in n_pairs:
-        generate_and_save_2pt(
-            ensemble="dt1p19_dt1p4",
-            level="2lvl",
-            op_sink=op_sink,
-            N1=n1,
-            N2=n2,
-        )
+    generate_and_save_2pt(
+        ensemble="dt1p19_dt1p4",
+        level="2lvl",
+        op_sink=op_emt2,
+        op_src=op_glue,
+    )

@@ -57,6 +57,14 @@ ENSEMBLE_GEOMETRY = {
     },
 }
 
+# Reference 2pt plateau fit results (value, error) keyed by ensemble name
+REFERENCE_MASSES = {
+    "dt1p19_dt1p4": {
+        "m_G": (0.6102, 0.0066),      # A1_P+ 2lvl combined diff [6, 12]
+        "delta_E": (0.6444, 0.0315),  # EMT2-A1_P+ 2lvl combined cosh [4, 9]
+    },
+}
+
 
 def translate(peCorr):
     """Extract central values, errors, and errors-of-errors from an Obs or sequence of Obs."""

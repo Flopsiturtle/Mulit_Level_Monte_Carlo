@@ -196,6 +196,27 @@ def wmean(data, ensemble=None):
     return result
 
 
+def symmetrize_3pt(corr, ts=None):
+    """Symmetrize a t0-averaged 3pt correlator by averaging tau with ts - tau."""
+    # Determine the source-sink separation from the sequence length when not passed explicitly
+    n = corr.T if isinstance(corr, pe.Corr) else len(corr)
+    sep = n - 1 if ts is None else int(ts)
+
+    # Combine each forward slice tau with its mirrored backward slice ts - tau
+    sym = [None] * (sep + 1)
+    for tau in range(sep // 2 + 1):
+        c_fwd = corr[tau]
+        c_bwd = corr[sep - tau]
+        val = c_fwd if tau == sep - tau else (c_fwd + c_bwd) / 2
+        sym[tau] = val
+        sym[sep - tau] = val
+
+    # Package the symmetrized slices into a pe.Corr and compute their errors
+    result = pe.Corr(sym)
+    result.gm()
+    return result
+
+
 def effective_mass(corr, T_max=None, mode="combined", variant=None, diff=True):
     """Compute effective mass from a pe.Corr or a wmean channel dict {'all', 'cross', 'same'}."""
     # Default to sinh for anti-symmetric difference correlators and cosh for standard correlators

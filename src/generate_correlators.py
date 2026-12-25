@@ -81,7 +81,8 @@ def compute_2pt_matrix(corr_fn, dset):
 def compute_3pt_matrix(corr_fn, dset, ts, tau_values=None):
     """Build a 2D array of three-point results indexed by [source_time, insertion_offset] for one ts."""
     T = dset[0].shape[-1]
-    taus = list(range(ts + 1)) if tau_values is None else list(tau_values)
+    # Default to all lattice time slices so the saved matrix covers every insertion offset
+    taus = list(range(T)) if tau_values is None else list(tau_values)
     grid = np.empty((T, len(taus)), dtype=object)
 
     for j, tau in enumerate(taus):

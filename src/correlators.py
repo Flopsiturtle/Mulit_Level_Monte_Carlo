@@ -188,10 +188,16 @@ def wmean(data, ensemble=None):
     return result
 
 
-def effective_mass(corr, T_max=None, mode="combined", variant="cosh"):
+def effective_mass(corr, T_max=None, mode="combined", variant=None, diff=True):
     """Compute effective mass from a pe.Corr or a wmean channel dict {'all', 'cross', 'same'}."""
-    # Helper to keep only [0, t_end) while preserving full lattice extent T for cosh
-    def _slice(c, t_end):
+    # Default to sinh for anti-symmetric difference correlators and cosh for standard correlators
+    if variant is None:
+        variant = "sinh" if diff else "cosh"
+
+    # Optionally take the forward difference to cancel constant offsets, then keep [0, t_end)
+    def _prepare(c, t_end):
+        if diff:
+            c = -c.deriv("forward")
         if t_end is None or t_end >= c.T:
             return c
         return pe.Corr([c[t] for t in range(t_end)], padding=[0, c.T - t_end])
@@ -199,8 +205,8 @@ def effective_mass(corr, T_max=None, mode="combined", variant="cosh"):
     # Select or combine channels when given a wmean channel dict
     if isinstance(corr, dict):
         if mode == "combined":
-            m_same = _slice(corr["same"], T_max).m_eff(variant=variant)
-            m_cross = _slice(corr["cross"], T_max).m_eff(variant=variant)
+            m_same = _prepare(corr["same"], T_max).m_eff(variant=variant)
+            m_cross = _prepare(corr["cross"], T_max).m_eff(variant=variant)
             m_same.gm()
             m_cross.gm()
             T_full = corr["same"].T
@@ -213,9 +219,9 @@ def effective_mass(corr, T_max=None, mode="combined", variant="cosh"):
             return meff
         if mode not in corr:
             raise KeyError(f"Unknown mode {mode!r}; expected 'combined' or one of {list(corr.keys())}.")
-        corr_use = _slice(corr[mode], T_max)
+        corr_use = _prepare(corr[mode], T_max)
     else:
-        corr_use = _slice(corr, T_max)
+        corr_use = _prepare(corr, T_max)
 
     # Compute the effective mass and evaluate its errors
     meff = corr_use.m_eff(variant=variant)

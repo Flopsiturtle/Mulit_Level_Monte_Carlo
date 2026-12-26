@@ -231,9 +231,11 @@ if __name__ == "__main__":
         prefactor=-_EMT_PREFACTOR,
     )
 
-    generate_and_save_2pt(
+    generate_and_save_3pt(
         ensemble="dt1p19_dt1p4",
-        level="2lvl",
-        op_sink=op_emt2,
+        level="3lvl",
+        op_ins=op_emt2,
+        op_sink=op_glue,
         op_src=op_glue,
+        ts_list=range(20)
     )

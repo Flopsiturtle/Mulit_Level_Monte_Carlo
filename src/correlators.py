@@ -217,6 +217,270 @@ def symmetrize_3pt(corr, ts=None):
     return result
 
 
+def correlator_ratio(data_3pt, data_2pt, ts_list=None, symmetrize=False):
+    """Build the 3pt/2pt correlator ratio R(tau, ts) = C_3pt(tau, ts) / C_2pt(ts) for each ts."""
+    # Default to all separations present in data_3pt in ascending order
+    if ts_list is None:
+        ts_list = sorted(data_3pt.keys())
+    else:
+        ts_list = [int(ts) for ts in ts_list]
+
+    # Use the combined channel when a wmean channel dict is passed for the 2pt correlator
+    c2_source = data_2pt["all"] if (isinstance(data_2pt, dict) and "all" in data_2pt) else data_2pt
+    c2_is_grid = isinstance(c2_source, np.ndarray) and c2_source.ndim == 2
+
+    # Average any 2D matrices over t0, optionally symmetrize the 3pt correlator, and divide by 2pt
+    ratios = {}
+    for ts in ts_list:
+        c2_ts = wmean(c2_source[:, ts]) if c2_is_grid else c2_source[ts]
+
+        item_3pt = data_3pt[ts]
+        if isinstance(item_3pt, np.ndarray) and item_3pt.ndim == 2:
+            c3 = wmean(item_3pt[:, : ts + 1])
+        else:
+            c3 = item_3pt
+
+        if symmetrize:
+            c3 = symmetrize_3pt(c3, ts=ts)
+
+        ratio = pe.Corr([c3[tau] / c2_ts for tau in range(ts + 1)])
+        ratio.gm()
+        ratios[ts] = ratio
+
+    return ratios
+
+
+def _unpack_param_err(param):
+    """Extract (value, error) floats from a pyerrors Obs, sequence, or plain number."""
+    if hasattr(param, "value") and hasattr(param, "dvalue"):
+        return float(param.value), float(param.dvalue)
+    if isinstance(param, (tuple, list, np.ndarray)):
+        val = float(param[0])
+        err = float(param[1]) if len(param) > 1 else 0.0
+        return val, err
+    return float(param), 0.0
+
+
+def fit_plateau_ratio(
+    ratios,
+    fit_ts_selection,
+    delta_E,
+    tau_cut=2,
+    symmetrize=False,
+    correlated=False,
+):
+    """Fit the two-state plateau model to precomputed ratios {ts: pe.Corr} over fit_ts_selection.
+
+    Uses 3 parameters (A, B1, B2) over [tau_cut, ts - tau_cut] when symmetrize=False,
+    and 2 parameters (A, B) over the unique half [tau_cut, ts // 2] when symmetrize=True.
+    Returns a result dict, or None if too few points exist or the linear system is singular.
+    """
+    dE_val, dE_err = _unpack_param_err(delta_E)
+
+    # Collect interior (bulk) slices from the selected separations
+    fit_tau, fit_ts, fit_val, fit_err, fit_obs = [], [], [], [], []
+    used_fit_ts = []
+
+    for ts in sorted({int(t) for t in fit_ts_selection if int(t) in ratios}):
+        tau_arr = np.arange(ts + 1)
+        is_bulk = (tau_arr >= tau_cut) & (tau_arr <= ts - tau_cut)
+        if not np.any(is_bulk):
+            continue
+
+        used_fit_ts.append(ts)
+        ratio_corr = ratios[ts]
+        val, err, _ = translate(ratio_corr)
+        is_fit_pt = is_bulk & (tau_arr <= ts // 2) if symmetrize else is_bulk
+
+        for tau_idx in tau_arr[is_fit_pt]:
+            fit_tau.append(float(tau_idx))
+            fit_ts.append(float(ts))
+            fit_val.append(float(val[tau_idx]))
+            fit_err.append(float(err[tau_idx]))
+            fit_obs.append(ratio_corr[int(tau_idx)])
+
+    n_params = 2 if symmetrize else 3
+    if len(fit_val) < n_params:
+        return None
+
+    fit_tau_arr = np.asarray(fit_tau, dtype=float)
+    fit_ts_arr = np.asarray(fit_ts, dtype=float)
+    fit_val_arr = np.asarray(fit_val, dtype=float)
+    fit_err_arr = np.asarray(fit_err, dtype=float)
+
+    # Build the linear design matrix for a fixed energy gap dE
+    def _design_matrix(tau, ts, dE):
+        exp_sink = np.exp(-dE * (ts - tau))
+        exp_src = np.exp(-dE * tau)
+        if symmetrize:
+            return np.column_stack([np.ones_like(tau), exp_sink + exp_src])
+        return np.column_stack([np.ones_like(tau), exp_sink, exp_src])
+
+    cov = pe.covariance(fit_obs) if correlated else None
+    inv_var = None if correlated else 1.0 / (fit_err_arr ** 2)
+
+    def _solve_fit(dE_test):
+        X = _design_matrix(fit_tau_arr, fit_ts_arr, dE_test)
+        if correlated:
+            W_X = np.linalg.solve(cov, X)
+            W_y = np.linalg.solve(cov, fit_val_arr)
+        else:
+            W_X = X * inv_var[:, None]
+            W_y = fit_val_arr * inv_var
+
+        XtWX = X.T @ W_X
+        popt = np.linalg.solve(XtWX, X.T @ W_y)
+        pcov = np.linalg.inv(XtWX)
+
+        residuals = fit_val_arr - X @ popt
+        W_res = np.linalg.solve(cov, residuals) if correlated else residuals * inv_var
+        chi2 = float(residuals @ W_res)
+        return popt, pcov, chi2
+
+    # Solve the weighted/correlated fit and propagate the energy-gap error via finite differences
+    try:
+        popt, pcov, chi2 = _solve_fit(dE_val)
+        stat_errs = np.sqrt(np.diag(pcov))
+
+        if dE_err > 0.0:
+            ddE = 1e-4
+            popt_plus, _, _ = _solve_fit(dE_val + ddE)
+            popt_minus, _, _ = _solve_fit(dE_val - ddE)
+            dpopt_ddE = (popt_plus - popt_minus) / (2.0 * ddE)
+            sys_errs = np.abs(dpopt_ddE) * dE_err
+        else:
+            sys_errs = np.zeros_like(popt)
+    except np.linalg.LinAlgError:
+        return None
+
+    tot_errs = np.sqrt(stat_errs ** 2 + sys_errs ** 2)
+    dof = len(fit_val_arr) - len(popt)
+    chi2_dof = chi2 / dof if dof > 0 else np.nan
+
+    return {
+        "A": float(popt[0]),
+        "dA_stat": float(stat_errs[0]),
+        "dA_sys": float(sys_errs[0]),
+        "dA_total": float(tot_errs[0]),
+        "popt": popt,
+        "stat_errs": stat_errs,
+        "sys_errs": sys_errs,
+        "tot_errs": tot_errs,
+        "chi2": chi2,
+        "dof": dof,
+        "chi2_dof": chi2_dof,
+        "used_fit_ts": used_fit_ts,
+        "dE_val": dE_val,
+        "dE_err": dE_err,
+        "symmetrize": symmetrize,
+        "correlated": correlated,
+    }
+
+
+def fit_summation_ratio(
+    ratios,
+    fit_ts_selection,
+    delta_E,
+    tau_cut=2,
+    correlated=False,
+):
+    """Fit S(ts) = slope * ts + intercept + C * exp(-delta_E * ts) over fit_ts_selection.
+
+    Sums precomputed ratios {ts: pe.Corr} over [tau_cut, ts - tau_cut] for each selected ts >= 2*tau_cut.
+    Returns a result dict, or None if fewer than 3 separations are available or the fit is singular.
+    """
+    dE_val, dE_err = _unpack_param_err(delta_E)
+
+    # Keep only separations present in ratios that have at least one slice inside the summation window
+    used_fit_ts = sorted(
+        {int(t) for t in fit_ts_selection if int(t) in ratios and int(t) >= 2 * tau_cut}
+    )
+    if len(used_fit_ts) < 3:
+        return None
+
+    # Build the summed ratio S(ts) for each selected separation and evaluate errors
+    S_corr = pe.Corr(
+        [sum(ratios[ts][tau] for tau in range(tau_cut, ts + 1 - tau_cut)) for ts in used_fit_ts]
+    )
+    S_corr.gm()
+    val, err, _ = translate(S_corr)
+
+    fit_ts = np.asarray(used_fit_ts, dtype=float)
+    fit_val = np.asarray(val, dtype=float)
+    fit_err = np.asarray(err, dtype=float)
+    fit_obs = list(S_corr)
+
+    # Build the linear design matrix for a fixed energy gap dE
+    def _design_matrix(t, dE):
+        return np.column_stack([t, np.ones_like(t), np.exp(-dE * t)])
+
+    cov = pe.covariance(fit_obs) if correlated else None
+    inv_var = None if correlated else 1.0 / (fit_err ** 2)
+
+    def _solve_fit(dE_test):
+        X = _design_matrix(fit_ts, dE_test)
+        if correlated:
+            W_X = np.linalg.solve(cov, X)
+            W_y = np.linalg.solve(cov, fit_val)
+        else:
+            W_X = X * inv_var[:, None]
+            W_y = fit_val * inv_var
+
+        XtWX = X.T @ W_X
+        popt = np.linalg.solve(XtWX, X.T @ W_y)
+        pcov = np.linalg.inv(XtWX)
+
+        residuals = fit_val - X @ popt
+        W_res = np.linalg.solve(cov, residuals) if correlated else residuals * inv_var
+        chi2 = float(residuals @ W_res)
+        return popt, pcov, chi2
+
+    # Solve the weighted/correlated fit and propagate the energy-gap error via finite differences
+    try:
+        popt, pcov, chi2 = _solve_fit(dE_val)
+        stat_errs = np.sqrt(np.diag(pcov))
+
+        if dE_err > 0.0:
+            ddE = 1e-4
+            popt_plus, _, _ = _solve_fit(dE_val + ddE)
+            popt_minus, _, _ = _solve_fit(dE_val - ddE)
+            dpopt_ddE = (popt_plus - popt_minus) / (2.0 * ddE)
+            sys_errs = np.abs(dpopt_ddE) * dE_err
+        else:
+            dpopt_ddE = np.zeros_like(popt)
+            sys_errs = np.zeros_like(popt)
+    except np.linalg.LinAlgError:
+        return None
+
+    tot_errs = np.sqrt(stat_errs ** 2 + sys_errs ** 2)
+    dof = len(fit_ts) - len(popt)
+    chi2_dof = chi2 / dof if dof > 0 else np.nan
+
+    return {
+        "slope": float(popt[0]),
+        "slope_stat": float(stat_errs[0]),
+        "slope_sys": float(sys_errs[0]),
+        "slope_total": float(tot_errs[0]),
+        "intercept": float(popt[1]),
+        "intercept_total": float(tot_errs[1]),
+        "C": float(popt[2]),
+        "C_total": float(tot_errs[2]),
+        "popt": popt,
+        "pcov": pcov,
+        "dpopt_ddE": dpopt_ddE,
+        "stat_errs": stat_errs,
+        "sys_errs": sys_errs,
+        "tot_errs": tot_errs,
+        "chi2": chi2,
+        "dof": dof,
+        "chi2_dof": chi2_dof,
+        "used_fit_ts": used_fit_ts,
+        "dE_val": dE_val,
+        "dE_err": dE_err,
+        "correlated": correlated,
+    }
+
+
 def effective_mass(corr, T_max=None, mode="combined", variant=None, diff=True):
     """Compute effective mass from a pe.Corr or a wmean channel dict {'all', 'cross', 'same'}."""
     # Default to sinh for anti-symmetric difference correlators and cosh for standard correlators

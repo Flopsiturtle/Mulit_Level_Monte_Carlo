@@ -225,17 +225,20 @@ def generate_and_save_3pt(
 
 
 if __name__ == "__main__":
+    # Define the glueball source/sink and EMT2 insertion operators
     op_glue = make_operator("Glueballs/momentum_0_0_0/iteration_3/shape_0/A1_P+")
     op_emt2 = make_operator(
         "EMT/momentum_0_0_0/iteration_0/representation_2",
         prefactor=-_EMT_PREFACTOR,
     )
 
+    # Recompute and overwrite the full-statistics 3-point matrices for ts = 0..14
     generate_and_save_3pt(
         ensemble="dt1p19_dt1p4",
         level="3lvl",
         op_ins=op_emt2,
         op_sink=op_glue,
         op_src=op_glue,
-        ts_list=range(20)
+        ts_list=range(15),
+        overwrite=True,
     )

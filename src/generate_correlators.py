@@ -188,9 +188,7 @@ def generate_and_save_3pt(
             "axes": ["t0", "tau"],
             "ts": int(ts),
         }
-        if not overwrite and _is_already_cached(metadata):
-            print(f"[skip] 3pt {ensemble} {level} ts={ts} already cached.")
-        else:
+        if overwrite or not _is_already_cached(metadata):
             pending_jobs.append((int(ts), metadata))
 
     if not pending_jobs:
@@ -233,12 +231,10 @@ if __name__ == "__main__":
     )
 
     # Recompute and overwrite the full-statistics 3-point matrices for ts = 0..14
-    generate_and_save_3pt(
+    generate_and_save_2pt(
         ensemble="dt1p19_dt1p4",
-        level="3lvl",
-        op_ins=op_emt2,
+        level="1lvl",
         op_sink=op_glue,
         op_src=op_glue,
-        ts_list=range(15),
-        overwrite=True,
+        N0=40,
     )

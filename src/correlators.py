@@ -522,6 +522,42 @@ def effective_mass(corr, T_max=None, mode="combined", variant=None, diff=True):
     return meff
 
 
+def fit_constant_gls(corr, t_min, t_max):
+    """Fit a constant plateau to corr[t_min..t_max] using correlated Generalized Least Squares.
+
+    Returns a dict with val, err, chi2, dof, and chi2_dof, or None if any slice is missing
+    or the covariance matrix is singular.
+    """
+    obs_window = [corr[t] for t in range(int(t_min), int(t_max) + 1)]
+    if len(obs_window) == 0 or any(obs is None for obs in obs_window):
+        return None
+
+    y = np.array([obs.value for obs in obs_window], dtype=float)
+    u = np.ones(len(y), dtype=float)
+    cov = pe.covariance(obs_window)
+
+    # Solve (u^T C^-1 y) / (u^T C^-1 u) for the correlated constant plateau estimate
+    try:
+        cov_inv_u = np.linalg.solve(cov, u)
+        val = float(cov_inv_u @ y / (u @ cov_inv_u))
+        err = float(np.sqrt(1.0 / (u @ cov_inv_u)))
+
+        residuals = y - val
+        chi2 = float(residuals @ np.linalg.solve(cov, residuals))
+    except np.linalg.LinAlgError:
+        return None
+
+    dof = len(y) - 1
+    chi2_dof = chi2 / dof if dof > 0 else np.nan
+    return {
+        "val": val,
+        "err": err,
+        "chi2": chi2,
+        "dof": dof,
+        "chi2_dof": chi2_dof,
+    }
+
+
 def dist_to_boundaries(t, bounds=(9, 19, 29, 39), T=40):
     """Computes the shortest distance to the nearest boundary on a periodic lattice of extent T."""
     t_arr = np.asarray(t)
